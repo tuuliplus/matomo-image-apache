@@ -38,7 +38,7 @@ write_compose() {
     MATOMO_TEST_APACHE_CONF_DIR="$temporary/apache-conf" \
     MATOMO_TEST_PHP_CONF_DIR="$temporary/php-conf" \
     awk '
-        /^  (matomo|archiver):$/ {
+        /^  (matomo|archiver|queue-worker):$/ {
             service = $1
             sub(/:$/, "", service)
             print
@@ -59,12 +59,12 @@ write_compose() {
             port_found = 1
             next
         }
-        (service == "matomo" || service == "archiver") && /^      - \.\/config:\/etc\/matomo:ro,z$/ {
+        (service == "matomo" || service == "archiver" || service == "queue-worker") && /^      - \.\/config:\/etc\/matomo:ro,z$/ {
             print "      - " ENVIRON["MATOMO_TEST_CONFIG_DIR"] ":/etc/matomo:ro,z"
             config_found++
             next
         }
-        (service == "matomo" || service == "archiver") && /^      - \.\/plugins:\/opt\/matomo\/plugins:ro,z$/ {
+        (service == "matomo" || service == "archiver" || service == "queue-worker") && /^      - \.\/plugins:\/opt\/matomo\/plugins:ro,z$/ {
             print "      - " ENVIRON["MATOMO_TEST_PLUGIN_DIR"] ":/opt/matomo/plugins:ro,z"
             plugins_found++
             next
@@ -81,7 +81,7 @@ write_compose() {
         }
         { print }
         END {
-            if (image_found != 1 || !port_found || config_found != 2 || plugins_found != 2 || !apache_found || !php_conf_found) {
+            if (image_found != 1 || !port_found || config_found != 3 || plugins_found != 3 || !apache_found || !php_conf_found) {
                 exit 1
             }
         }
@@ -107,7 +107,8 @@ cleanup() {
         compose logs archiver >&2 || true
         compose logs database >&2 || true
     fi
-    compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+    "$runtime" rm -f "$name-queue-worker" >/dev/null 2>&1 || true
+    compose --profile queued-tracking down --volumes --remove-orphans >/dev/null 2>&1 || true
     "$runtime" image rm "$upgrade" >/dev/null 2>&1 || true
     rm -rf "$temporary"
     exit "$status"
@@ -399,6 +400,44 @@ if [ "$stop_seconds" -ge 10 ] || [ "$stop_exit" -ne 0 ] \
     || ! grep -q 'done: .*no error' "$temporary/stopped-archive.log"; then
     cat "$temporary/stopped-archive.log" >&2
     echo >&2 "Stopping the archiver took ${stop_seconds}s, exited with $stop_exit or did not let the archive finish"
+    exit 1
+fi
+COMPOSE_PROFILES=queued-tracking compose config --services > "$temporary/queued-services"
+grep -qx redis "$temporary/queued-services"
+grep -qx queue-worker "$temporary/queued-services"
+compose --profile queued-tracking up -d redis
+attempt=0
+until matomo_exec_www_data php -r '$redis = new Redis(); exit($redis->connect("redis") && $redis->ping() ? 0 : 1);' 2>/dev/null; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 30 ] || { echo >&2 "Matomo could not reach the example Redis service"; exit 1; }
+    sleep 1
+done
+# Stopping the queue worker must let a running batch finish rather than kill it.
+# A stand-in console records each run's start and end, so this needs no plugin.
+"$runtime" run -d --name "$name-queue-worker" --user www-data --stop-signal SIGTERM \
+    --entrypoint sh "$image" -c '
+        mkdir /tmp/stand-in
+        printf "#!/bin/sh\necho start >> /tmp/runs\nsleep 3\necho finish >> /tmp/runs\n" \
+            > /tmp/stand-in/console
+        chmod +x /tmp/stand-in/console
+        PATH="/tmp/stand-in:$PATH" exec matomo-queue-worker
+    ' >/dev/null
+attempt=0
+until "$runtime" exec "$name-queue-worker" test -e /tmp/runs 2>/dev/null; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 100 ] || { echo >&2 "The queue worker did not start a run"; exit 1; }
+    sleep 0.1
+done
+stop_started="$(date +%s)"
+"$runtime" stop --time 30 "$name-queue-worker" >/dev/null
+stop_seconds=$(($(date +%s) - stop_started))
+stop_exit="$("$runtime" inspect "$name-queue-worker" --format '{{.State.ExitCode}}')"
+"$runtime" cp "$name-queue-worker:/tmp/runs" "$temporary/queue-worker-runs"
+"$runtime" rm "$name-queue-worker" >/dev/null
+if [ "$stop_seconds" -ge 10 ] || [ "$stop_exit" -ne 0 ] \
+    || [ "$(cat "$temporary/queue-worker-runs")" != "$(printf 'start\nfinish')" ]; then
+    cat "$temporary/queue-worker-runs" >&2
+    echo >&2 "Stopping the queue worker took ${stop_seconds}s, exited with $stop_exit, cut a run short or started another"
     exit 1
 fi
 if ! matomo_exec_www_data php console diagnostics:run \
