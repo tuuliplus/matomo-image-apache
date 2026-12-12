@@ -22,6 +22,7 @@ upstream tag exists, so a new Matomo release may not be available immediately.
 - [Quick Start](#quick-start)
 - [Image Tags](#image-tags)
 - [Updating Matomo](#updating-matomo)
+  - [Updating With Queued Tracking](#updating-with-queued-tracking)
 - [Scheduled Archiving](#scheduled-archiving)
 - [Queued Tracking](#queued-tracking)
 - [Configuration and Storage](#configuration-and-storage)
@@ -193,7 +194,9 @@ docker compose stop matomo archiver
    If you enabled the [queued tracking](#queued-tracking) profile, add
    `queue-worker` to the `pull`, `stop` and archiver restart commands in these
    steps so it uses the new image and does not write to the database during
-   the migration. Queued requests stay in Redis until it starts again.
+   the migration. Queued requests stay in Redis until it starts again. To keep
+   accepting tracking requests during the update instead, follow
+   [Updating With Queued Tracking](#updating-with-queued-tracking).
 
 4. Back up the database and this image's `/var/lib/matomo` state volume while
    Matomo is stopped. Store backups separately and protect them because they
@@ -247,6 +250,78 @@ Use its reported digest in Compose instead of the tag, for example
 `ghcr.io/tuuliplus/matomo-image-apache@sha256:<digest-from-inspect>`. Replace
 the placeholder with the full digest. A digest identifies the image content
 even if a registry tag is changed or deleted.
+
+### Updating With Queued Tracking
+
+With [queued tracking](#queued-tracking) enabled, Matomo can keep accepting
+tracking requests while the database is migrated. The running web container
+keeps the old release and only adds tracking requests to Redis; the worker
+writes them to the database once the new release is running. Tracking requests
+then fail only while Compose replaces the web container, which took one to two
+seconds in testing. Avoiding even that gap needs a second web container behind a
+reverse proxy, which the example does not include.
+
+This procedure was tested with updates from Matomo 5.10.1 to 5.14.3 and from
+5.14.3 to 6.0.0 (QueuedTracking 5.2.4 to 6.0.7), with tracking requests sent
+continuously throughout. Every accepted request was recorded after the update,
+including requests the old release accepted after the database was migrated.
+The test used a small database, so its migrations took seconds. On a large
+database, the queue grows in Redis for as long as the migration runs; the plugin
+estimates about 2 KB of memory per queued request. The test covered tracking
+only: avoid using Matomo's web interface between the migration and replacing
+the web container, because the old release is then running on the new
+database.
+
+Use these steps instead of steps 2 to 6 above:
+
+1. Pull the new image for all three Matomo services:
+
+```sh
+docker compose config -q
+docker compose pull matomo archiver queue-worker
+```
+
+2. Stop the worker and the archiver, but leave `matomo` running. From now on,
+   tracking requests only add to the queue and do not write to the database:
+
+```sh
+docker compose stop queue-worker archiver
+```
+
+3. Back up the database and the `/var/lib/matomo` state volume. Matomo is still
+   running, so use a backup method that is consistent while the database is in
+   use, such as `mariadb-dump --single-transaction`, and avoid changing
+   settings until the update is finished.
+
+4. Run the database migration in a one-off container. The running `matomo`
+   container keeps serving tracking requests with the old release:
+
+```sh
+docker compose run --rm --no-deps matomo console core:update --yes
+```
+
+   If the update needs new custom-plugin releases, put them in a new folder and
+   change the three `plugins` mounts to it together with the image tag, before
+   this step. Do not replace files in the folder the running container uses.
+
+5. Replace the web container with the new release and regenerate the tracker:
+
+```sh
+docker compose up -d --force-recreate matomo
+docker compose exec matomo console custom-matomo-js:update
+```
+
+6. Start the worker and the archiver with the new image. The worker then writes
+   the requests queued during the update:
+
+```sh
+docker compose up -d --force-recreate queue-worker archiver
+docker compose exec --user www-data matomo console queuedtracking:monitor
+```
+
+If the migration fails, leave the worker and the archiver stopped and follow
+Matomo's recovery guidance. Queued requests stay in Redis, also if you restore
+the database backup, and are written once the worker runs again.
 
 ## Scheduled Archiving
 
