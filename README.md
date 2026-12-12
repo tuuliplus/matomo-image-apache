@@ -254,23 +254,26 @@ even if a registry tag is changed or deleted.
 ### Updating With Queued Tracking
 
 With [queued tracking](#queued-tracking) enabled, Matomo can keep accepting
-tracking requests while the database is migrated. The running web container
-keeps the old release and only adds tracking requests to Redis; the worker
-writes them to the database once the new release is running. Tracking requests
-then fail only while Compose replaces the web container, which took one to two
-seconds in testing. Avoiding even that gap needs a second web container behind a
-reverse proxy, which the example does not include.
+tracking requests during an update. While the worker is stopped, the web
+container only adds tracking requests to Redis, so it can be replaced with the
+new release before the database is migrated. The worker writes the queued
+requests once the migration is done. Tracking requests then fail only while
+Compose replaces the web container, which took one to two seconds in testing.
+Avoiding even that gap needs a second web container behind a reverse proxy,
+which the example does not include.
+
+This follows Matomo's usual update order: replace the code first, then update
+the database. Until the migration finishes, Matomo's web interface asks for the
+database update instead of showing reports, so run the migration right after
+replacing the web container.
 
 This procedure was tested with updates from Matomo 5.10.1 to 5.14.3 and from
 5.14.3 to 6.0.0 (QueuedTracking 5.2.4 to 6.0.7), with tracking requests sent
 continuously throughout. Every accepted request was recorded after the update,
-including requests the old release accepted after the database was migrated.
-The test used a small database, so its migrations took seconds. On a large
-database, the queue grows in Redis for as long as the migration runs; the plugin
-estimates about 2 KB of memory per queued request. The test covered tracking
-only: avoid using Matomo's web interface between the migration and replacing
-the web container, because the old release is then running on the new
-database.
+including requests the new release accepted before the database was migrated.
+The test used one web container and a small database, so its migrations took
+seconds. On a large database, the queue grows in Redis for as long as the
+migration runs; the plugin estimates about 2 KB of memory per queued request.
 
 Use these steps instead of steps 2 to 6 above:
 
@@ -281,8 +284,10 @@ docker compose config -q
 docker compose pull matomo archiver queue-worker
 ```
 
-2. Stop the worker and the archiver, but leave `matomo` running. From now on,
-   tracking requests only add to the queue and do not write to the database:
+2. Stop the worker and the archiver, but leave `matomo` running. The worker
+   finishes its current run first, which can take about 20 seconds. From now
+   on, tracking requests only add to the queue and do not write to the
+   database:
 
 ```sh
 docker compose stop queue-worker archiver
@@ -293,21 +298,22 @@ docker compose stop queue-worker archiver
    use, such as `mariadb-dump --single-transaction`, and avoid changing
    settings until the update is finished.
 
-4. Run the database migration in a one-off container. The running `matomo`
-   container keeps serving tracking requests with the old release:
+4. Replace the web container with the new release. It accepts tracking requests
+   again as soon as it starts, before the database is migrated:
 
 ```sh
-docker compose run --rm --no-deps matomo console core:update --yes
+docker compose up -d --force-recreate matomo
 ```
 
    If the update needs new custom-plugin releases, put them in a new folder and
    change the three `plugins` mounts to it together with the image tag, before
    this step. Do not replace files in the folder the running container uses.
 
-5. Replace the web container with the new release and regenerate the tracker:
+5. Run the database migration in the new web container, then regenerate the
+   tracker:
 
 ```sh
-docker compose up -d --force-recreate matomo
+docker compose exec matomo console core:update --yes
 docker compose exec matomo console custom-matomo-js:update
 ```
 
