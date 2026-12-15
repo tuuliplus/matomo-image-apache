@@ -1,0 +1,41 @@
+#!/bin/sh
+set -u
+
+# Write requests queued by the QueuedTracking plugin to the database, one short run at a
+# time, so the worker can stop between batches instead of being killed during one.
+# The plugin removes a batch from the queue only after committing it; a worker killed
+# between those two steps leaves the batch queued and it is recorded twice.
+
+stopping=0
+# Stop on SIGTERM and on Ctrl-C. The image's own stop signal is Apache's SIGWINCH,
+# which terminals also send whenever their window is resized, so worker deployments
+# set SIGTERM as their stop signal instead. Set this first so no stop is missed.
+trap 'stopping=1' TERM INT
+
+# Run a console command to its end even when a stop arrives, and exit if it fails, such as
+# before Matomo is installed, so the container's restart policy retries with increasing
+# delays instead of this script retrying at once.
+console_to_end() {
+    # A background command in a non-interactive shell ignores Ctrl-C, so it is not cut
+    # short by it either.
+    console "$@" &
+    command=$!
+    # A stop signal interrupts wait; keep waiting so the command finishes its work.
+    while :; do
+        wait "$command"
+        status=$?
+        kill -0 "$command" 2>/dev/null || break
+    done
+    [ "$status" = 0 ] || exit "$status"
+}
+
+# Activate the plugin this worker serves, so running the worker is enough to use the queue.
+# Matomo leaves an already active plugin unchanged.
+console_to_end plugin:activate QueuedTracking --quiet
+
+while [ "$stopping" = 0 ]; do
+    # Use the cycle and pause from the plugin's own Supervisor example: ten passes over
+    # the queue, two seconds apart. Shorter runs would restart Matomo more often while
+    # idle; longer runs would make stopping wait longer.
+    console_to_end queuedtracking:process --cycle=10 --sleep=2 --quiet
+done

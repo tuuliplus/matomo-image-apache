@@ -6,5 +6,6 @@ example/apache-conf/*
 example/php-conf/*
 !example/php-conf/.gitkeep
 example/plugins/*
-!example/plugins/.gitkeep
+# Keep the QueuedTracking plugin the example uses by default.
+!example/plugins/QueuedTracking/
 node_modules/

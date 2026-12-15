@@ -38,7 +38,7 @@ write_compose() {
     MATOMO_TEST_APACHE_CONF_DIR="$temporary/apache-conf" \
     MATOMO_TEST_PHP_CONF_DIR="$temporary/php-conf" \
     awk '
-        /^  (matomo|archiver):$/ {
+        /^  (matomo|archiver|queue-worker):$/ {
             service = $1
             sub(/:$/, "", service)
             print
@@ -59,12 +59,12 @@ write_compose() {
             port_found = 1
             next
         }
-        (service == "matomo" || service == "archiver") && /^      - \.\/config:\/etc\/matomo:ro,z$/ {
+        (service == "matomo" || service == "archiver" || service == "queue-worker") && /^      - \.\/config:\/etc\/matomo:ro,z$/ {
             print "      - " ENVIRON["MATOMO_TEST_CONFIG_DIR"] ":/etc/matomo:ro,z"
             config_found++
             next
         }
-        (service == "matomo" || service == "archiver") && /^      - \.\/plugins:\/opt\/matomo\/plugins:ro,z$/ {
+        (service == "matomo" || service == "archiver" || service == "queue-worker") && /^      - \.\/plugins:\/opt\/matomo\/plugins:ro,z$/ {
             print "      - " ENVIRON["MATOMO_TEST_PLUGIN_DIR"] ":/opt/matomo/plugins:ro,z"
             plugins_found++
             next
@@ -81,7 +81,7 @@ write_compose() {
         }
         { print }
         END {
-            if (image_found != 1 || !port_found || config_found != 2 || plugins_found != 2 || !apache_found || !php_conf_found) {
+            if (image_found != 1 || !port_found || config_found != 3 || plugins_found != 3 || !apache_found || !php_conf_found) {
                 exit 1
             }
         }
@@ -107,6 +107,7 @@ cleanup() {
         compose logs archiver >&2 || true
         compose logs database >&2 || true
     fi
+    "$runtime" rm -f "$name-queue-worker" >/dev/null 2>&1 || true
     compose down --volumes --remove-orphans >/dev/null 2>&1 || true
     "$runtime" image rm "$upgrade" >/dev/null 2>&1 || true
     rm -rf "$temporary"
@@ -400,6 +401,115 @@ if [ "$stop_seconds" -ge 10 ] || [ "$stop_exit" -ne 0 ] \
     cat "$temporary/stopped-archive.log" >&2
     echo >&2 "Stopping the archiver took ${stop_seconds}s, exited with $stop_exit or did not let the archive finish"
     exit 1
+fi
+compose config --services > "$temporary/services"
+grep -qx redis "$temporary/services"
+grep -qx queue-worker "$temporary/services"
+compose up -d redis
+attempt=0
+until matomo_exec_www_data php -r '$redis = new Redis(); exit($redis->connect("redis") && $redis->ping() ? 0 : 1);' 2>/dev/null; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 30 ] || { echo >&2 "Matomo could not reach the example Redis service"; exit 1; }
+    sleep 1
+done
+# Stopping the queue worker must let the command it is running finish rather than kill it,
+# both while it activates the plugin and during a queue run, and must start no new command.
+# A stand-in console records each command's start and end, so this needs no plugin.
+for stop_after in plugin:activate queuedtracking:process; do
+    "$runtime" run -d --name "$name-queue-worker" --user www-data --stop-signal SIGTERM \
+        --entrypoint sh "$image" -c '
+            mkdir /tmp/stand-in
+            printf "#!/bin/sh\necho \"start \$1\" >> /tmp/runs\nsleep 3\necho \"finish \$1\" >> /tmp/runs\n" \
+                > /tmp/stand-in/console
+            chmod +x /tmp/stand-in/console
+            PATH="/tmp/stand-in:$PATH" exec matomo-queue-worker
+        ' >/dev/null
+    attempt=0
+    until "$runtime" exec "$name-queue-worker" grep -qx "start $stop_after" /tmp/runs 2>/dev/null; do
+        attempt=$((attempt + 1))
+        [ "$attempt" -lt 100 ] || { echo >&2 "The queue worker did not start $stop_after"; exit 1; }
+        sleep 0.1
+    done
+    stop_started="$(date +%s)"
+    "$runtime" stop --time 30 "$name-queue-worker" >/dev/null
+    stop_seconds=$(($(date +%s) - stop_started))
+    stop_exit="$("$runtime" inspect "$name-queue-worker" --format '{{.State.ExitCode}}')"
+    "$runtime" cp "$name-queue-worker:/tmp/runs" "$temporary/queue-worker-runs"
+    "$runtime" rm "$name-queue-worker" >/dev/null
+    if [ "$stop_seconds" -ge 10 ] || [ "$stop_exit" -ne 0 ] \
+        || [ "$(tail -n 1 "$temporary/queue-worker-runs")" != "finish $stop_after" ]; then
+        cat "$temporary/queue-worker-runs" >&2
+        echo >&2 "Stopping the queue worker during $stop_after took ${stop_seconds}s, exited with $stop_exit, cut it short or started another command"
+        exit 1
+    fi
+done
+# The example's queue worker must activate the QueuedTracking plugin from the example's plugins
+# folder. A tracking request must wait in Redis while the worker is stopped and be written once
+# it runs, and stopping the real worker must end cleanly. The example's plugin release supports
+# one Matomo major, so images for another major skip this check.
+plugin_major="$(sed -n 's/.*"matomo": *">=\([0-9]*\)\..*/\1/p' \
+    "$root/example/plugins/QueuedTracking/plugin.json")"
+image_major="$(matomo_exec sh -c 'echo "${MATOMO_VERSION%%.*}"')"
+if [ "$plugin_major" != "$image_major" ]; then
+    echo "Skipping the queued tracking check: the example's QueuedTracking supports Matomo $plugin_major, not $image_major."
+else
+    cp -R "$root/example/plugins/QueuedTracking" "$temporary/plugins/QueuedTracking"
+    tracked_actions() {
+        compose exec -T database sh -c \
+            'MYSQL_PWD="$MARIADB_PASSWORD" mariadb --host=127.0.0.1 --user="$MARIADB_USER" --batch --skip-column-names "$MARIADB_DATABASE" --execute="SELECT COUNT(*) FROM matomo_log_link_visit_action"'
+    }
+    # Use the example's own queue settings from the common configuration. Activating the plugin
+    # rewrites its section in the installation's config.ini.php, so settings stored there would be
+    # lost; settings in the common configuration are kept.
+    cp "$temporary/config/common.config.ini.php" "$temporary/common-without-queue.config.ini.php"
+    {
+        cat "$temporary/common-without-queue.config.ini.php"
+        awk '/^\[/ { queue = ($0 == "[QueuedTracking]") } queue' \
+            "$root/example/config/common.config.ini.php"
+    } > "$temporary/config/new.config.ini.php"
+    grep -qx 'queueEnabled = 1' "$temporary/config/new.config.ini.php"
+    mv "$temporary/config/new.config.ini.php" "$temporary/config/common.config.ini.php"
+    compose up -d --no-deps queue-worker
+    # Wait until the worker processes the queue, which it starts only after activation finishes.
+    # The bracket keeps this check from matching its own command line.
+    attempt=0
+    until compose exec -T queue-worker sh -c 'grep -lq "queuedtracking[:]process" /proc/[0-9]*/cmdline' 2>/dev/null; do
+        attempt=$((attempt + 1))
+        [ "$attempt" -lt 60 ] || { compose logs queue-worker >&2; echo >&2 "The queue worker did not start processing the queue"; exit 1; }
+        sleep 1
+    done
+    matomo_exec_www_data php console plugin:list | grep -q 'QueuedTracking.*Activated' || {
+        echo >&2 "The queue worker did not activate QueuedTracking"
+        exit 1
+    }
+    # Each web container caches its tracking settings, including the active plugins, for up to
+    # five minutes, and the worker activated the plugin from another container; clear that cache
+    # so the web container queues requests now instead of after it expires.
+    matomo_exec_www_data php console cache:clear >/dev/null
+    worker_container="$(compose ps --quiet queue-worker)"
+    compose stop queue-worker >/dev/null
+    [ "$("$runtime" inspect "$worker_container" --format '{{.State.ExitCode}}')" = 0 ] || {
+        compose logs queue-worker >&2
+        echo >&2 "The queue worker did not stop cleanly"
+        exit 1
+    }
+    actions_before="$(tracked_actions)"
+    http_status "/matomo.php?idsite=1&rec=1&send_image=0&url=https%3A%2F%2Fexample.invalid%2Fqueued" 204
+    [ "$(tracked_actions)" = "$actions_before" ] || {
+        echo >&2 "The QueuedTracking plugin wrote a request instead of queueing it"
+        exit 1
+    }
+    compose start queue-worker >/dev/null
+    attempt=0
+    until [ "$(tracked_actions)" = "$((actions_before + 1))" ]; do
+        attempt=$((attempt + 1))
+        [ "$attempt" -lt 60 ] || { compose logs queue-worker >&2; echo >&2 "The queue worker did not record the queued request"; exit 1; }
+        sleep 1
+    done
+    compose rm -sf queue-worker >/dev/null
+    matomo_exec_www_data php console plugin:deactivate QueuedTracking
+    mv "$temporary/common-without-queue.config.ini.php" "$temporary/config/common.config.ini.php"
+    rm -r "$temporary/plugins/QueuedTracking"
 fi
 if ! matomo_exec_www_data php console diagnostics:run \
     --matomo-domain=http://127.0.0.1 \
