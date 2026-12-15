@@ -106,6 +106,10 @@ After completing the installer, check **Matomo → Diagnostic → System Check**
 for the archiver status. With the example schedule, the next run starts within
 five minutes; earlier runs may have failed before installation was complete.
 
+The example also runs [queued tracking](#queued-tracking): a `queue-worker`
+service restarts until the installation is finished, then activates the
+QueuedTracking plugin and writes queued tracking requests to the database.
+
 MariaDB uses the exact version tag `11.4.14` rather than a moving series tag.
 Update that version deliberately when applying database updates.
 
@@ -179,22 +183,20 @@ The steps below cover this image's example Compose services and persistent state
 
 ```sh
 docker compose config -q
-docker compose pull matomo archiver
+docker compose pull matomo archiver queue-worker
 ```
 
-3. Stop Matomo and the archiver, including any other Matomo replicas and
-   archivers. Optionally block public traffic at your proxy or firewall if
-   you want to finish tracker regeneration and verification before accepting
-   requests after Matomo restarts. For the example Compose stack:
+3. Stop Matomo, the archiver and the queue worker, including any other Matomo
+   replicas, archivers and workers. Optionally block public traffic at your
+   proxy or firewall if you want to finish tracker regeneration and
+   verification before accepting requests after Matomo restarts. For the example Compose stack:
 
 ```sh
-docker compose stop matomo archiver
+docker compose stop matomo archiver queue-worker
 ```
 
-   If you enabled the [queued tracking](#queued-tracking) profile, add
-   `queue-worker` to the `pull`, `stop` and archiver restart commands in these
-   steps so it uses the new image and does not write to the database during
-   the migration. Queued requests stay in Redis until it starts again. To keep
+   Stopping the queue worker keeps it from writing to the database during the
+   migration; queued requests stay in Redis until it starts again. To keep
    accepting tracking requests during the update instead, follow
    [Updating With Queued Tracking](#updating-with-queued-tracking).
 
@@ -221,16 +223,17 @@ docker compose ps matomo
 docker compose logs --tail=100 matomo
 ```
 
-After verifying Matomo, restart the archiver:
+After verifying Matomo, restart the archiver and the queue worker:
 
 ```sh
-docker compose up -d --force-recreate archiver
+docker compose up -d --force-recreate archiver queue-worker
 ```
 
 If you blocked public traffic, restore it after verification. Otherwise, the
 example's published port 80 accepts requests as soon as Matomo starts. No
 separate traffic block is needed while Matomo is stopped. If the migration
-fails, leave Matomo and archiving stopped and follow Matomo's recovery guidance.
+fails, leave Matomo, archiving and the queue worker stopped and follow
+Matomo's recovery guidance.
 
 The two generated tracker files, `matomo.js` and `piwik.js`, are kept in the
 state volume so plugin tracker code survives recreation and every container
@@ -305,9 +308,9 @@ docker compose stop queue-worker archiver
 docker compose up -d --force-recreate matomo
 ```
 
-   If the update needs new custom-plugin releases, put them in a new folder and
-   change the three `plugins` mounts to it together with the image tag, before
-   this step. Do not replace files in the folder the running container uses.
+   If the update needs new custom-plugin releases, such as a QueuedTracking
+   release for a new Matomo major, put them in a new folder and change the
+   three `plugins` mounts to it together with the image tag, before this step. Do not replace files in the folder the running container uses.
 
 5. Run the database migration in the new web container, then regenerate the
    tracker:
@@ -367,51 +370,46 @@ stores tracking requests in Redis and writes them to the database in batches, so
 tracking stays fast during traffic peaks. See Matomo's
 [Redis tracking FAQ](https://matomo.org/faq/how-to/faq_19738/) for when it helps.
 The image includes the `phpredis` extension the plugin needs for a single Redis
-server, and the Compose example has two optional services for it:
+server. The Compose example uses queued tracking by default:
 
+- `plugins/QueuedTracking` is an unmodified copy of the plugin's 6.0.7 release
+  from the Matomo marketplace, for the Matomo 6 release the example selects.
 - `redis` holds the queue. Matomo reaches it at the service name `redis`; it is
   not published outside the Compose network.
-- `queue-worker` runs the image's `matomo-queue-worker` as `www-data`, which
-  repeats `console queuedtracking:process` in short runs, writing queued
-  requests to the database.
+- `queue-worker` runs the image's `matomo-queue-worker` as `www-data`. It
+  activates the plugin, then repeats `console queuedtracking:process` in short
+  runs, writing queued requests to the database.
 
-The example `config/common.config.ini.php` points the plugin at `redis` and turns
-off processing during tracking requests, leaving that work to `queue-worker` so
-visitors' tracking requests return without waiting for database writes. Settings
-in that file are fixed and hidden on the plugin's settings page; its other
-settings remain editable there.
+The example `config/common.config.ini.php` enables the queue, points the plugin
+at `redis` and turns off processing during tracking requests, leaving that work
+to `queue-worker` so visitors' tracking requests return without waiting for
+database writes. Settings in that file are fixed and hidden on the plugin's
+settings page; its other settings remain editable there.
 
-To use it:
-
-1. Download the QueuedTracking release compatible with your Matomo version from
-   the plugin page and extract it so `plugins/QueuedTracking/plugin.json`
-   exists.
-2. Uncomment `COMPOSE_PROFILES=queued-tracking` in `.env`, then recreate the
-   services so Matomo loads the plugin and the optional services start:
-
-```sh
-docker compose up -d --force-recreate
-```
-
-3. Activate the plugin and check the Redis connection:
+Matomo has no setting in the common configuration that activates a plugin: its
+list of active plugins is an array, which the installation's own configuration
+replaces as a whole. The worker therefore activates the plugin when it starts.
+Until Matomo is installed, that fails and the worker is restarted with
+increasing delays. Tracking requests are written directly until the plugin is
+active, and for up to 5 minutes after that, until each web container's cached
+tracking settings expire; no requests are lost meanwhile. Check the Redis
+connection and the queue with:
 
 ```sh
-docker compose exec matomo console plugin:activate QueuedTracking
 docker compose exec --user www-data matomo console queuedtracking:test
-```
-
-4. Enable **Queue enabled** under **Administration → System → General
-   settings → QueuedTracking**. Matomo checks the Redis connection before saving.
-
-Then check the queue with:
-
-```sh
 docker compose exec --user www-data matomo console queuedtracking:monitor
 docker compose logs queue-worker
 ```
 
-The worker only logs errors. Until the plugin is installed and activated, it
-fails and is restarted, so enable the profile only together with the plugin.
+The worker only logs errors.
+
+The plugin copy is part of your deployment, like any custom plugin, and is not
+updated with the image. Each plugin release supports one Matomo major: with a
+Matomo 5 image, replace `plugins/QueuedTracking` with a 5.x release from the
+[plugin page](https://plugins.matomo.org/QueuedTracking), and replace it with a
+matching release before moving to a new Matomo major. After replacing it with
+another release, run `core:update --yes`. Do not switch to an older release than
+the one already installed: Matomo does not undo a plugin's database updates.
 
 The plugin removes a batch from the queue only after writing it to the
 database, so a worker killed between those two steps leaves the batch queued
@@ -426,14 +424,22 @@ same in your own worker deployments. A worker that is killed anyway, by that
 timeout, a crash or a lost host, can still record one batch twice.
 
 Without `queue-worker`, queued requests are not recorded in reports: keep it
-running whenever the queue is enabled. Before removing the plugin or the
-optional services, disable the queue and wait until `queuedtracking:monitor`
-shows empty queues. Redis keeps the queue in memory and saves it to the `redis`
-volume using its default periodic snapshots, so a Redis crash can lose requests
-queued since the last snapshot. Add `--appendonly yes` as the `redis` service's
-command if you need Redis to save every write. For more throughput, increase
+running whenever the queue is enabled. Redis keeps the queue in memory and
+saves it to the `redis` volume using its default periodic snapshots, so a Redis
+crash can lose requests queued since the last snapshot. Add `--appendonly yes`
+as the `redis` service's command if you need Redis to save every write. For more throughput, increase
 **Number of queue workers** in the plugin settings and run the same number of
 workers with `docker compose up -d --scale queue-worker=2`.
+
+To run without queued tracking, remove `queueEnabled = 1` from
+`config/common.config.ini.php`; Matomo writes tracking requests directly from
+then on. Wait until `queuedtracking:monitor` shows empty queues, then deactivate
+the plugin, and remove the `[QueuedTracking]` section, `plugins/QueuedTracking`
+and the `redis` and `queue-worker` services:
+
+```sh
+docker compose exec matomo console plugin:deactivate QueuedTracking
+```
 
 ## Configuration and Storage
 
@@ -584,8 +590,8 @@ Compose example runs one web container and is not a load-balanced setup.
   served by all of them, including containers started later. After an image
   upgrade the shared copy keeps the previous release's tracker until it is
   regenerated; see [Updating Matomo](#updating-matomo).
-- **Upgrades.** Stop every web container and the archiver, then run the
-  database migration once, as described in
+- **Upgrades.** Stop every web container, the archiver and the queue workers,
+  then run the database migration once, as described in
   [Updating Matomo](#updating-matomo).
 
 ## Custom Apache Configuration
@@ -726,6 +732,10 @@ custom plugins from `/opt/matomo/plugins`. Apache serves allowed custom assets
 under `/custom-plugins/`. No bundled plugin directory is hidden by a mount.
 Custom plugins cannot replace bundled plugin names, and top-level symlink
 plugins are rejected to avoid ambiguous mount targets.
+
+The example's `plugins/` folder already contains QueuedTracking, which the
+example uses for [queued tracking](#queued-tracking). Add your plugins next to
+it.
 
 Mounting a plugin does not activate it. For a compatible plugin:
 
@@ -920,6 +930,7 @@ are documented here instead of adding invalid comments or nonstandard keys:
 - [Native external plugin directories](https://github.com/matomo-org/matomo/blob/6.0.0/core/Plugin/Manager.php).
 - [Matomo's generated access restrictions](https://github.com/matomo-org/matomo/blob/6.0.0/plugins/Installation/ServerFilesGenerator.php).
 - [ExtraTools requirements](https://github.com/Digitalist-Open-Cloud/Matomo-Plugin-ExtraTools)
+- [QueuedTracking plugin source](https://github.com/matomo-org/plugin-QueuedTracking).
 
 Matomo is GPL-3.0-or-later; its distribution licenses are retained in the image.
 PHP, Apache, Debian packages and other bundled dependencies retain their own

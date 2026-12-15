@@ -66,16 +66,15 @@ services:
     # Keep scheduled archiving active after a crash or reboot.
     restart: unless-stopped
 
-  # Optional: write tracking requests queued by the QueuedTracking plugin to the database.
+  # Write tracking requests queued by the QueuedTracking plugin to the database.
   queue-worker:
-    # Start only when the queued-tracking profile is enabled, because the plugin is installed separately.
-    profiles: [queued-tracking]
     # Use the same image and persistent installation as the web service.
     image: *matomo-image
     # Run as the web-server user so files Matomo creates stay writable by the web service.
     user: www-data
-    # Keep processing the queue in short runs; only errors are logged.
-    # The restart policy starts a new worker if a run fails.
+    # Activate the plugin from ./plugins, then keep processing the queue in short runs; only
+    # errors are logged. The restart policy starts a new worker if a run fails, such as before
+    # Matomo is installed.
     command: ["/usr/local/bin/matomo-queue-worker"]
     # Stop with SIGTERM: the image's default stop signal is meant for Apache and the
     # worker ignores it, so stopping would wait for the timeout and kill a batch in progress.
@@ -99,11 +98,9 @@ services:
     # Keep the queue processed after a crash or reboot.
     restart: unless-stopped
 
-  # Optional: hold tracking requests queued by the QueuedTracking plugin until the worker writes them.
+  # Hold tracking requests queued by the QueuedTracking plugin until the worker writes them.
   # Matomo reaches it at this service name, as set in config/common.config.ini.php.
   redis:
-    # Start only when the queued-tracking profile is enabled.
-    profiles: [queued-tracking]
     # Pin the Redis version so upgrades happen when you choose.
     image: redis:8.12.2
     # Keep Redis's periodic snapshots of queued requests when its container is replaced.

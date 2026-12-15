@@ -9,24 +9,33 @@ set -u
 stopping=0
 # Stop on SIGTERM and on Ctrl-C. The image's own stop signal is Apache's SIGWINCH,
 # which terminals also send whenever their window is resized, so worker deployments
-# set SIGTERM as their stop signal instead.
+# set SIGTERM as their stop signal instead. Set this first so no stop is missed.
 trap 'stopping=1' TERM INT
+
+# Run a console command to its end even when a stop arrives, and exit if it fails, such as
+# before Matomo is installed, so the container's restart policy retries with increasing
+# delays instead of this script retrying at once.
+console_to_end() {
+    # A background command in a non-interactive shell ignores Ctrl-C, so it is not cut
+    # short by it either.
+    console "$@" &
+    command=$!
+    # A stop signal interrupts wait; keep waiting so the command finishes its work.
+    while :; do
+        wait "$command"
+        status=$?
+        kill -0 "$command" 2>/dev/null || break
+    done
+    [ "$status" = 0 ] || exit "$status"
+}
+
+# Activate the plugin this worker serves, so running the worker is enough to use the queue.
+# Matomo leaves an already active plugin unchanged.
+console_to_end plugin:activate QueuedTracking --quiet
 
 while [ "$stopping" = 0 ]; do
     # Use the cycle and pause from the plugin's own Supervisor example: ten passes over
     # the queue, two seconds apart. Shorter runs would restart Matomo more often while
     # idle; longer runs would make stopping wait longer.
-    # A background command in a non-interactive shell ignores Ctrl-C, so the run is not
-    # cut short by it either.
-    console queuedtracking:process --cycle=10 --sleep=2 --quiet &
-    run=$!
-    # A stop signal interrupts wait; keep waiting so the current run finishes its batch.
-    while :; do
-        wait "$run"
-        status=$?
-        kill -0 "$run" 2>/dev/null || break
-    done
-    # Exit on failure, such as the plugin not being activated, so the container's restart
-    # policy retries with increasing delays instead of this loop retrying at once.
-    [ "$status" = 0 ] || exit "$status"
+    console_to_end queuedtracking:process --cycle=10 --sleep=2 --quiet
 done
